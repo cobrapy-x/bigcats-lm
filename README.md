@@ -1,118 +1,136 @@
 # bigcats-lm
 
-A small GPT-style transformer language model trained from scratch. Custom BPE
-tokenizer, custom transformer, no Hugging Face models, no pretrained weights.
+A ~50M parameter language model trained from scratch. Custom byte-level BPE
+tokenizer, custom transformer, no pretrained weights and no Hugging Face model
+code — every component in this repo is implemented here.
 
-Default setup: **~12M parameters** trained on **~60M tokens of TinyStories** —
-2.1M synthetic children's stories written specifically so that models this
-small can still produce coherent English. About **1–1.5 hours on a free
-Colab T4**.
+> The name is historical: the first version trained on Wikipedia articles about
+> big cats. It is now a general-purpose model.
 
-## Quick start (Colab)
+| | |
+|---|---|
+| Parameters | ~50M (`d_model` 640, 8 layers, 10 heads, SwiGLU) |
+| Context | 512 tokens |
+| Vocabulary | 16,384 byte-level BPE |
+| Architecture | RoPE, RMSNorm, SwiGLU, no biases, tied embeddings, KV-cache |
+| Data | ~1B tokens — FineWeb-Edu + Cosmopedia-v2 + TinyStories |
+| Training | ~5-6 hours on a free Colab T4, across 2-3 sessions |
 
-Open `bigcats_colab.ipynb`, set **Runtime → Change runtime type → T4 GPU**,
-and run the cells. It mounts Drive so the prepared dataset and checkpoints
-survive disconnects.
+## Quick start
 
-## Quick start (local)
+**Colab** — open `bigcats_colab.ipynb`, set Runtime → T4 GPU, run the cells.
+Training spans several sessions; re-run the train cell until it reports 100%.
+
+**Local**
 
 ```bash
 pip install -r requirements.txt
-
-python data/prepare.py          # download + tokenize (~10-15 min, cached)
-python train.py                 # train
-python generate.py "Once upon a time"
+python data/prepare.py            # stream + tokenize ~1B tokens
+python train.py                   # train
+python generate.py --chat         # interactive
 ```
 
-## How the pipeline fits together
+## Pipeline
 
 ```
-data/prepare.py   text  ->  tokenizer.json + train.bin + val.bin + meta.json
-train.py          bins  ->  checkpoints/best_model.pt, checkpoints/last.pt
+data/prepare.py   streamed text  ->  tokenizer.json + train.bin + val.bin + meta.json
+train.py          bins           ->  checkpoints/best_model.pt, checkpoints/last.pt
 generate.py       checkpoint + tokenizer -> text
 ```
 
-`config.py` holds every setting. `DATASET` picks which folder under `data/`
-to train on, and the model's vocabulary size is read from that dataset's
-`meta.json` — so the tokenizer and the embedding table can never disagree.
-
-## Choosing a dataset
+`config.py` holds every setting, and most accept an environment-variable
+override so you can vary a run without editing the file:
 
 ```bash
-python data/prepare.py                     # TinyStories, 250 MB (default)
-python data/prepare.py --mb 500            # more data
-python data/prepare.py --text-file my.txt --name mydata   # your own corpus
+BACKUP_DIR=/content/drive/MyDrive/bigcats-lm/checkpoints MAX_MINUTES=150 python train.py
+BATCH_SIZE=12 GRAD_ACCUM=4 python train.py     # if you hit OOM
 ```
 
-Documents are separated by blank lines and each is wrapped in `<BOS> … <EOS>`.
+The model's vocabulary size is read from the dataset's `meta.json`, so the
+embedding table can never silently disagree with the tokenizer.
 
-The original Wikipedia big-cat articles are still in `data/raw/`. You can
-train on them (`--text-file data/raw/bigcats_corpus.txt --name bigcats`), but
-at ~69k tokens they are far too small for a model this size — useful mainly as
-a fast smoke test.
+## Architecture
 
-### How much data do you actually need?
+Modern decoder-only transformer. What each choice replaced, and why:
 
-Rough guide: **~20 tokens per parameter**. A 12M-parameter model wants around
-240M tokens to be well-trained. Far below that and it stays undertrained; many
-repeated passes over a small corpus and it memorises instead of generalising.
-`train.py` prints how many passes your settings imply, so you can see which
-side you are on.
+| Component | Instead of | Why |
+| --- | --- | --- |
+| **RoPE** | learned position embeddings | Rotates queries/keys by an angle proportional to position, so attention depends on *relative* distance. Zero parameters, and it does not hard-stop at `max_seq`. |
+| **RMSNorm** | LayerNorm | Drops the mean-centring, which turned out to do almost nothing. Faster, same quality. |
+| **SwiGLU** | GELU MLP | A gate branch multiplies an up branch, letting the layer suppress features per-dimension. Three matrices instead of two, so `d_ff` is ~2/3 of the usual 4x. |
+| **No biases** | biases everywhere | At this scale they add parameters and memory traffic and nothing else. |
+| **KV-cache** | recompute every step | Generation goes from O(n²) to O(n). Measured ~7x faster on a 200-token sample. |
 
-## Tuning
+## Tokenizer
 
-| Setting | What it does |
-| --- | --- |
-| `MAX_STEPS` | How long to train. Each step sees `BATCH_SIZE × MAX_SEQ` tokens. |
-| `MAX_MINUTES` | Optional wall-clock stop. Handy on free Colab — it checkpoints and exits cleanly. |
-| `BATCH_SIZE` / `GRAD_ACCUM` | Hitting out-of-memory? Halve `BATCH_SIZE` and double `GRAD_ACCUM` — same effective batch, less VRAM. |
-| `D_MODEL` / `N_LAYERS` | Model size. `N_HEADS` must divide `D_MODEL` evenly. |
-| `RESUME` | Continue from `checkpoints/last.pt`. On by default. |
+Byte-level BPE, in the style of GPT-2.
 
-## Storage format
-
-Token ids are stored as raw `uint16` in `train.bin` / `val.bin` and read with
-`np.memmap`. A Python list of 60M ints would need ~2 GB of RAM; the same data
-as uint16 is 120 MB on disk and training reads random slices without loading
-any of it. This is why the dataset size is limited by disk, not memory.
-
-(`uint16` is valid while the vocabulary stays under 65,536 tokens.)
-
-## Notes on the tokenizer
-
-`tokenizer/bpe_tokenizer.py` is a from-scratch BPE implementation:
-
-- **GPT-2-style pre-tokenization**, so punctuation, capitalisation and
-  newlines survive. `encode` → `decode` is lossless.
-- **Encoding uses merge ranks plus a per-word cache**, so cost depends on word
-  length rather than vocabulary size.
-- **Merge training keeps pair counts incrementally**, using a lazy max-heap
-  and a pair→word index instead of recounting the whole corpus each merge.
-  A 4096-token vocabulary trains on a 20 MB sample in a few seconds.
-- **Whitespace is stored as visible markers** inside tokens (`Ġ` space,
-  `Ċ` newline, `ĉ` tab), the same trick GPT-2 uses.
-- **Special tokens have fixed ids**: `<PAD>`=0, `<UNK>`=1, `<BOS>`=2, `<EOS>`=3.
-- Saved files carry a `format_version`; older files raise
-  `TokenizerFormatError` rather than silently producing garbage.
-
-Self-test:
+- **256 base symbols — one per byte.** Text is UTF-8 encoded first, so no input
+  can ever be out-of-vocabulary. `encode` → `decode` is always lossless, on any
+  Unicode, including text no character of which appeared in training.
+- Bytes are mapped to printable stand-in characters (space → `Ġ`, newline →
+  `Ċ`) so tokens stay ordinary strings and the vocab file stays readable.
+- **Merge training keeps pair counts incrementally**, using a lazy max-heap and
+  a pair→word index rather than recounting the corpus for every merge.
+  A 16,384-token vocabulary trains on a 30 MB sample in about 10 seconds.
+- **Encoding applies merges by rank with a per-word cache**, so cost scales with
+  word length, not vocabulary size.
+- Special tokens have fixed ids: `<|pad|>`=0, `<|unk|>`=1, `<|bos|>`=2, `<|eos|>`=3.
 
 ```bash
-python -m tokenizer.bpe_tokenizer
+python -m tokenizer.bpe_tokenizer     # self-test
 ```
 
-## Checkpoints
+## Data
 
-- `best_model.pt` — lowest validation loss so far
-- `last.pt` — most recent, including optimizer state for resuming
+`data/prepare.py` streams several sources at weighted proportions, encoding as
+documents arrive so download and tokenization overlap.
 
-Both store the model config and vocab size alongside the weights, so
-`generate.py` rebuilds the right architecture without you keeping `config.py`
-in sync by hand.
+```bash
+python data/prepare.py                      # default mix, 1B tokens
+python data/prepare.py --tokens 300         # smaller
+python data/prepare.py --mix web            # FineWeb-Edu only
+python data/prepare.py --text-file my.txt --name mydata
+```
+
+The default mix is 50% FineWeb-Edu-Dedup, 40% Cosmopedia-v2, 10% TinyStories.
+Hugging Face's SmolLM work found small models learn far more per token from
+clean, well-structured prose than from raw web scrape, which is why synthetic
+textbooks make up so much of it.
+
+Token ids are stored as raw `uint16` and read with `np.memmap`. A Python list
+of 1B ints would need ~28 GB of RAM; as uint16 on disk it is 2 GB, and training
+reads random slices without loading any of it.
+
+## Training
+
+Step-based, not epoch-based — with a billion tokens you may never complete a
+pass, and steps make the LR schedule and checkpointing straightforward.
+Linear warmup then cosine decay to `MIN_LR`.
+
+**Multi-session runs.** Set `MAX_MINUTES` and training stops cleanly at the
+limit, having saved everything. Re-running continues from where it stopped:
+
+- `last.pt` — weights + optimizer state, everything needed to resume (~574 MB)
+- `best_model.pt` — weights only, the artifact you keep (~192 MB)
+
+`BACKUP_DIR` mirrors both to Google Drive. `last.pt` is mirrored every
+`BACKUP_EVERY` evals rather than every eval, because copying 574 MB over a
+network filesystem too often costs more training time than it saves.
+
+Keep `CHECKPOINT_DIR` and the `.bin` files on **local disk**, never on Drive.
+
+## How much data does a model this size need?
+
+Roughly **20 tokens per parameter**. 50M parameters wants ~1B tokens, which is
+what the default config trains on. `train.py` prints how many passes your
+settings imply, so you can see which side of that you are on.
+
+If train and val loss track each other closely, the model is capacity-limited —
+make it bigger. If val lags well behind train, it is memorising — get more data.
 
 ## Credits
 
-TinyStories: Eldan & Li, *"TinyStories: How Small Can Language Models Be and
-Still Speak Coherent English?"* (2023) —
-[paper](https://arxiv.org/abs/2305.07759) ·
-[dataset](https://huggingface.co/datasets/roneneldan/TinyStories) (CDLA-Sharing-1.0)
+- [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) — Eldan & Li, [paper](https://arxiv.org/abs/2305.07759) (CDLA-Sharing-1.0)
+- [SmolLM-Corpus](https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus) — Hugging Face (ODC-BY), containing Cosmopedia-v2 and FineWeb-Edu-Dedup
+- Architecture follows the LLaMA line of work; the training loop's structure owes a lot to nanoGPT.

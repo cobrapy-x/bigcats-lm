@@ -2,15 +2,23 @@
 import os
 import torch
 
+
+def _env_int(name, default):
+    return int(os.environ.get(name, default))
+
+
+def _env_float(name, default=None):
+    v = os.environ.get(name)
+    return float(v) if v else default
+
+
 # -- Paths -------------------------------------------------------------
-# Paths are built from the repo root instead of the current directory, so
-# train.py works no matter which folder you launch it from.
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # Which prepared dataset to train on. Build one with:
-#     python data/prepare.py                     -> data/tinystories/
-#     python data/prepare.py --dataset bigcats   -> data/bigcats/
-DATASET  = "tinystories"
+#     python data/prepare.py                  -> data/general/
+#     python data/prepare.py --mix stories    -> data/stories/
+DATASET  = os.environ.get("DATASET", "general")
 DATA_DIR = os.path.join(ROOT, "data", DATASET)
 
 TRAIN_BIN      = os.path.join(DATA_DIR, "train.bin")
@@ -19,8 +27,7 @@ META_PATH      = os.path.join(DATA_DIR, "meta.json")
 TOKENIZER_PATH = os.path.join(DATA_DIR, "tokenizer.json")
 
 # Checkpoints are written here first. Keep this on FAST LOCAL DISK.
-CHECKPOINT_DIR = os.environ.get("CHECKPOINT_DIR",
-                                os.path.join(ROOT, "checkpoints"))
+CHECKPOINT_DIR = os.environ.get("CHECKPOINT_DIR", os.path.join(ROOT, "checkpoints"))
 
 # Optional second location that checkpoints are copied to after every eval.
 # On Colab set this to a Google Drive folder, so a disconnect costs you minutes
@@ -35,53 +42,56 @@ BACKUP_DIR = os.environ.get("BACKUP_DIR") or None
 
 # -- Tokenizer ---------------------------------------------------------
 # Informational only -- the real value is read from the dataset's meta.json,
-# because the model's embedding table must match the tokenizer exactly.
-VOCAB_SIZE = 4096
+# so the embedding table can never disagree with the tokenizer.
+VOCAB_SIZE = 16384
 
-# -- Model (~12M parameters) -------------------------------------------
-# The old 1M-param model was far too small to learn general English. This is
-# still tiny by modern standards but comfortably trains on a free Colab T4.
-D_MODEL  = 384
-N_HEADS  = 6          # must divide D_MODEL evenly (384 / 6 = 64)
-N_LAYERS = 6
-D_FF     = 1536
-MAX_SEQ  = 256
-DROPOUT  = 0.1
+# -- Model (~50M parameters) -------------------------------------------
+# RoPE + RMSNorm + SwiGLU, no biases, tied embeddings. See model/transformer.py
+# for why each of those replaced its GPT-2-era equivalent.
+D_MODEL  = 640
+N_HEADS  = 10          # head_dim = 640/10 = 64 (must be even for RoPE)
+N_LAYERS = 8
+D_FF     = 1728        # SwiGLU uses 3 matrices instead of 2, so d_ff is
+                       # ~2/3 of the usual 4x to keep the parameter count level
+MAX_SEQ  = 512
+ROPE_BASE = 10000.0
+
+# Dropout is 0 on purpose. It fights overfitting, and at ~20 tokens per
+# parameter this model sees almost every token once -- there is nothing to
+# overfit to. Raise it only if you train many passes over a small dataset.
+DROPOUT  = 0.0
 
 # -- Training ----------------------------------------------------------
-# Training is measured in STEPS, not epochs. With a large dataset you may
-# never finish even one pass, and steps make the learning-rate schedule and
-# mid-run checkpointing straightforward.
-BATCH_SIZE    = 64
-GRAD_ACCUM    = 1        # raise this (and lower BATCH_SIZE) if you hit OOM
-MAX_STEPS     = int(os.environ.get("MAX_STEPS", 15000))
+# Sized for a free Colab T4. If you hit CUDA out-of-memory, halve BATCH_SIZE
+# and double GRAD_ACCUM -- same effective batch, roughly half the memory.
+BATCH_SIZE   = _env_int("BATCH_SIZE", 24)
+GRAD_ACCUM   = _env_int("GRAD_ACCUM", 2)
+MAX_STEPS    = _env_int("MAX_STEPS", 40000)
 
-# Optional wall-clock stop. Training saves a checkpoint and exits cleanly when
-# it is reached, so the next run resumes. Useful on free Colab, which can
-# disconnect after a few hours:
-#     MAX_MINUTES=90 python train.py
-MAX_MINUTES   = float(os.environ["MAX_MINUTES"]) if os.environ.get("MAX_MINUTES") else None
+# Optional wall-clock stop. Saves a checkpoint and exits cleanly, so the next
+# run resumes. Essential when a run spans several Colab sessions:
+#     MAX_MINUTES=150 python train.py
+MAX_MINUTES  = _env_float("MAX_MINUTES")
 
-LR            = 6e-4
-MIN_LR        = 6e-5
-WARMUP_STEPS  = 200
-WEIGHT_DECAY  = 0.1
-BETA1, BETA2  = 0.9, 0.95
-GRAD_CLIP     = 1.0
+LR           = 6e-4
+MIN_LR       = 6e-5
+WARMUP_STEPS = 500
+WEIGHT_DECAY = 0.1
+BETA1, BETA2 = 0.9, 0.95
+GRAD_CLIP    = 1.0
 
-EVAL_INTERVAL = 500      # steps between validation passes / checkpoints
-EVAL_ITERS    = 100      # batches per validation pass
-LOG_INTERVAL  = 50
+EVAL_INTERVAL = _env_int("EVAL_INTERVAL", 1000)
+EVAL_ITERS    = _env_int("EVAL_ITERS", 60)
+LOG_INTERVAL  = _env_int("LOG_INTERVAL", 50)
 
-RESUME = True            # continue from checkpoints/last.pt if it exists
-SEED   = 1337
+RESUME = os.environ.get("RESUME", "1") != "0"
+SEED   = _env_int("SEED", 1337)
 
-# Tokens per optimizer step -- handy sanity check when you change the above.
+# Tokens per optimizer step -- the number to reason about when changing any of
+# BATCH_SIZE / GRAD_ACCUM / MAX_SEQ.
 TOKENS_PER_STEP = BATCH_SIZE * GRAD_ACCUM * MAX_SEQ
 
 # -- Device ------------------------------------------------------------
-# CUDA is checked FIRST so a Colab GPU runtime is actually used. The original
-# order only looked for MPS, so on Colab it silently fell back to CPU.
 if torch.cuda.is_available():
     DEVICE = torch.device("cuda")
 elif torch.backends.mps.is_available():
@@ -89,9 +99,19 @@ elif torch.backends.mps.is_available():
 else:
     DEVICE = torch.device("cpu")
 
-# Mixed precision (fp16) roughly halves memory and speeds up the matmuls.
 USE_AMP = DEVICE.type == "cuda"
 
-# torch.compile can give a solid speedup but costs a minute of warmup and is
-# fragile on some Colab images. Off by default.
-COMPILE = False
+# fp16 rather than bf16 on purpose: bf16 needs Ampere (A100/RTX 30xx) or newer,
+# and Colab's free tier gives you a T4, which is Turing. Asking for bf16 there
+# is silently slow. fp16 needs the GradScaler that train.py sets up.
+AMP_DTYPE = torch.float16
+
+# torch.compile can give a real speedup but costs a minute of warmup and is
+# fragile on some Colab images. Off by default; try COMPILE=1 if you like.
+COMPILE = os.environ.get("COMPILE", "0") == "1"
+
+# How often to mirror last.pt (weights + optimizer, ~600 MB at 50M params) to
+# BACKUP_DIR, counted in eval intervals. best_model.pt is weights-only and is
+# always mirrored. Raise this if Drive writes are eating your training time;
+# lower it if you would rather lose fewer steps to a disconnect.
+BACKUP_EVERY = _env_int("BACKUP_EVERY", 3)

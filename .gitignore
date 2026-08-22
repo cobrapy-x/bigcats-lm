@@ -3,11 +3,12 @@ __pycache__/
 .DS_Store
 .ipynb_checkpoints/
 
-# Built by data/prepare.py -- large, regenerate instead of committing
-data/*/raw.txt
-data/*/*.bin
-data/*/tokenizer.json
+# Built by data/prepare.py -- gigabytes, regenerate instead of committing
+data/*/train.bin
+data/*/val.bin
 data/*/meta.json
+data/*/tokenizer.json
+data/*/raw.txt
 
 # Written by train.py
 checkpoints/*.pt

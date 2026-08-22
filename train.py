@@ -31,7 +31,7 @@ import torch
 import torch.nn as nn
 
 from config import *
-from model.transformer import TinyTransformer
+from model.transformer import GPT
 
 
 # -- Data --------------------------------------------------------------
@@ -83,7 +83,7 @@ def estimate_loss(model, splits, criterion, vocab_size):
         losses = torch.zeros(EVAL_ITERS)
         for k in range(EVAL_ITERS):
             x, y = get_batch(data, BATCH_SIZE, MAX_SEQ, DEVICE)
-            with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=USE_AMP):
+            with torch.autocast(device_type=DEVICE.type, dtype=AMP_DTYPE, enabled=USE_AMP):
                 logits = model(x)
                 loss   = criterion(logits.reshape(-1, vocab_size), y.reshape(-1))
             losses[k] = loss.item()
@@ -132,11 +132,13 @@ def main():
     # means it memorises instead of generalising.
 
     # -- model
-    model = TinyTransformer(
+    model = GPT(
         vocab_size=vocab_size, d_model=D_MODEL, n_heads=N_HEADS,
         n_layers=N_LAYERS, d_ff=D_FF, max_seq=MAX_SEQ, dropout=DROPOUT,
+        rope_base=ROPE_BASE,
     ).to(DEVICE)
-    print(f"Parameters: {model.count_params():,}")
+    print(f"Parameters: {model.count_params():,} "
+          f"({model.count_params(non_embedding=True):,} excluding embeddings)")
 
     # Weight decay on matrices only. Biases and LayerNorm gains are 1-D and
     # decaying them just fights the normalisation.
@@ -182,28 +184,63 @@ def main():
         print("Compiling model (this takes a minute)...")
         model = torch.compile(model)
 
-    def save(path, step, val_loss):
-        """Write a checkpoint locally, then mirror it to BACKUP_DIR if set."""
-        torch.save({
+    def _payload(step, val_loss, with_optimizer):
+        data = {
             "model": getattr(model, "_orig_mod", model).state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scaler": scaler.state_dict(),
             "step": step,
             "best_val": best_val,
             "val_loss": val_loss,
             "vocab_size": vocab_size,
             "dataset": meta["name"],
             "config": dict(d_model=D_MODEL, n_heads=N_HEADS, n_layers=N_LAYERS,
-                           d_ff=D_FF, max_seq=MAX_SEQ, dropout=DROPOUT),
-        }, path)
+                           d_ff=D_FF, max_seq=MAX_SEQ, dropout=DROPOUT,
+                           rope_base=ROPE_BASE),
+            "arch": "rope-rmsnorm-swiglu",
+        }
+        if with_optimizer:
+            data["optimizer"] = optimizer.state_dict()
+            data["scaler"]    = scaler.state_dict()
+        return data
 
-        if BACKUP_DIR:
-            try:
-                os.makedirs(BACKUP_DIR, exist_ok=True)
-                shutil.copy2(path, os.path.join(BACKUP_DIR, os.path.basename(path)))
-            except OSError as e:
-                # Drive hiccups shouldn't kill an otherwise healthy run.
-                print(f"  (backup to {BACKUP_DIR} failed: {e})")
+    def backup(path):
+        """Copy a checkpoint to BACKUP_DIR (typically Drive)."""
+        if not BACKUP_DIR:
+            return
+        try:
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            t0 = time.time()
+            shutil.copy2(path, os.path.join(BACKUP_DIR, os.path.basename(path)))
+            dt = time.time() - t0
+            if dt > 20:
+                print(f"  (backup of {os.path.basename(path)} took {dt:.0f}s -- "
+                      f"raise BACKUP_EVERY if this is eating your training time)")
+        except OSError as e:
+            # A Drive hiccup shouldn't kill an otherwise healthy run.
+            print(f"  (backup to {BACKUP_DIR} failed: {e})")
+
+    def save_resume(step, val_loss, do_backup):
+        """last.pt: weights + optimizer, everything needed to continue.
+
+        Adam keeps two extra tensors per parameter, so this file is ~3x the
+        size of the weights alone (~600 MB at 50M params). It is written
+        locally every eval, but only mirrored to Drive every BACKUP_EVERY
+        evals -- copying that much over a network filesystem too often costs
+        more training time than the extra safety is worth.
+        """
+        path = os.path.join(CHECKPOINT_DIR, "last.pt")
+        torch.save(_payload(step, val_loss, with_optimizer=True), path)
+        if do_backup:
+            backup(path)
+
+    def save_best(step, val_loss):
+        """best_model.pt: weights only -- this is the artifact you keep.
+
+        No optimizer state, so it is ~1/3 the size and cheap to mirror. It is
+        all generate.py needs.
+        """
+        path = os.path.join(CHECKPOINT_DIR, "best_model.pt")
+        torch.save(_payload(step, val_loss, with_optimizer=False), path)
+        backup(path)
 
     # -- training loop
     print(f"\nTraining from step {start_step:,} to {MAX_STEPS:,}\n")
@@ -212,6 +249,7 @@ def main():
     running   = 0.0
     deadline  = t_start + MAX_MINUTES * 60 if MAX_MINUTES else None
     step      = start_step
+    n_evals   = 0
 
     while step < MAX_STEPS:
         lr = lr_at(step)
@@ -221,7 +259,7 @@ def main():
         optimizer.zero_grad(set_to_none=True)
         for micro in range(GRAD_ACCUM):
             x, y = get_batch(train_data, BATCH_SIZE, MAX_SEQ, DEVICE)
-            with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=USE_AMP):
+            with torch.autocast(device_type=DEVICE.type, dtype=AMP_DTYPE, enabled=USE_AMP):
                 logits = model(x)
                 loss   = criterion(logits.reshape(-1, vocab_size), y.reshape(-1))
                 loss   = loss / GRAD_ACCUM
@@ -244,14 +282,16 @@ def main():
             running, t_log = 0.0, time.time()
 
         if step % EVAL_INTERVAL == 0 or step == MAX_STEPS:
+            n_evals += 1
             losses = estimate_loss(model, splits, criterion, vocab_size)
             ppl    = math.exp(min(losses["val"], 20))
             marker = ""
             if losses["val"] < best_val:
                 best_val = losses["val"]
-                save(os.path.join(CHECKPOINT_DIR, "best_model.pt"), step, losses["val"])
+                save_best(step, losses["val"])
                 marker = "  <- best"
-            save(last_path, step, losses["val"])
+            save_resume(step, losses["val"],
+                        do_backup=(n_evals % BACKUP_EVERY == 0 or step == MAX_STEPS))
             print(f"  eval @ {step}: train {losses['train']:.4f} | "
                   f"val {losses['val']:.4f} | ppl {ppl:.1f}{marker}")
             t_log = time.time()
@@ -259,7 +299,14 @@ def main():
         if deadline and time.time() > deadline:
             print(f"\nHit the {MAX_MINUTES}-minute budget at step {step:,}.")
             losses = estimate_loss(model, splits, criterion, vocab_size)
-            save(last_path, step, losses["val"])
+            if losses["val"] < best_val:
+                best_val = losses["val"]
+                save_best(step, losses["val"])
+            # Always mirror on the way out -- this is exactly the moment the
+            # session is about to end.
+            save_resume(step, losses["val"], do_backup=True)
+            print(f"Resume by running this again: {step:,}/{MAX_STEPS:,} steps done "
+                  f"({100 * step / MAX_STEPS:.0f}%), val {losses['val']:.4f}")
             break
 
     mins = (time.time() - t_start) / 60
