@@ -156,29 +156,69 @@ def main():
     start_step, best_val = 0, float("inf")
     last_path = os.path.join(CHECKPOINT_DIR, "last.pt")
 
+    def incompatibility(ckpt):
+        """Return why this checkpoint cannot be resumed, or None if it can.
+
+        Checking only vocab_size is not enough. A checkpoint from a different
+        architecture can agree on vocab size and still blow up inside
+        load_state_dict with a key or shape error -- which is a confusing way
+        to find out you pointed at an old run's folder.
+        """
+        if ckpt.get("vocab_size") != vocab_size:
+            return f"vocab size {ckpt.get('vocab_size')} != {vocab_size}"
+        if ckpt.get("arch") != "rope-rmsnorm-swiglu":
+            return f"architecture '{ckpt.get('arch', 'pre-RoPE (legacy)')}' != current"
+        cfg  = ckpt.get("config", {})
+        want = dict(d_model=D_MODEL, n_heads=N_HEADS, n_layers=N_LAYERS,
+                    d_ff=D_FF, max_seq=MAX_SEQ)
+        for k, v in want.items():
+            if cfg.get(k) != v:
+                return f"{k}={cfg.get(k)} != {v}"
+        if "optimizer" not in ckpt:
+            return "no optimizer state (weights-only checkpoint)"
+        return None
+
+    def reject(where, why):
+        print("\n" + "!" * 62)
+        print(f"! Ignoring the checkpoint in {where}:")
+        print(f"!   {why}")
+        print("! This is almost always a checkpoint from an EARLIER model.")
+        print("! Starting from scratch. To silence this, move the old run aside:")
+        print(f"!   mv {where} {where.rstrip('/')}-old")
+        print("!" * 62 + "\n")
+
     # A fresh Colab VM has an empty local checkpoints/ even though Drive still
     # holds the run. Pull it back before deciding there is nothing to resume.
     if RESUME and BACKUP_DIR and not os.path.exists(last_path):
         backup_last = os.path.join(BACKUP_DIR, "last.pt")
         if os.path.exists(backup_last):
-            print(f"Restoring checkpoint from {BACKUP_DIR}")
-            os.makedirs(CHECKPOINT_DIR, exist_ok=True)
-            for name in ("last.pt", "best_model.pt"):
-                src = os.path.join(BACKUP_DIR, name)
-                if os.path.exists(src):
-                    shutil.copy2(src, os.path.join(CHECKPOINT_DIR, name))
+            # Check before copying: these files are hundreds of MB and the
+            # backup is usually on a slow network filesystem.
+            probe = torch.load(backup_last, map_location="cpu", weights_only=False)
+            why   = incompatibility(probe)
+            del probe
+            if why:
+                reject(BACKUP_DIR, why)
+            else:
+                print(f"Restoring checkpoint from {BACKUP_DIR}")
+                os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+                for name in ("last.pt", "best_model.pt"):
+                    src = os.path.join(BACKUP_DIR, name)
+                    if os.path.exists(src):
+                        shutil.copy2(src, os.path.join(CHECKPOINT_DIR, name))
 
     if RESUME and os.path.exists(last_path):
         ckpt = torch.load(last_path, map_location=DEVICE, weights_only=False)
-        if ckpt.get("vocab_size") == vocab_size:
+        why  = incompatibility(ckpt)
+        if why:
+            reject(CHECKPOINT_DIR, why)
+        else:
             model.load_state_dict(ckpt["model"])
             optimizer.load_state_dict(ckpt["optimizer"])
             scaler.load_state_dict(ckpt["scaler"])
             start_step = ckpt["step"]
             best_val   = ckpt.get("best_val", float("inf"))
             print(f"Resumed from step {start_step:,} (best val {best_val:.4f})")
-        else:
-            print("Checkpoint vocab does not match this dataset; starting fresh.")
 
     if COMPILE:
         print("Compiling model (this takes a minute)...")
